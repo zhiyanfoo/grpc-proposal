@@ -219,10 +219,11 @@ queue buffers, but given the current spec, utilizing `request_body_buffer_limit`
 to starting with a hardcoded value, with non-xds configuration for overriding (or even starting
 with a large buffer size with no overrides).
 
-The `Route` value overrides the `VirtualHost` value, including when the route
-explicitly sets zero. If both omit `request_body_buffer_limit`, each mirror
-gets a 1 MiB limit. A zero limit leaves no room for even the 5-byte gRPC
-message prefix.
+As with the [RDS retry policy](A44-xds-retry.md#workflow-of-xds-retry),
+`request_body_buffer_limit` on the matched `Route` takes precedence over
+the `VirtualHost` value, even when the route explicitly sets it to `0`.
+If both omit the field, each mirror gets a 1 MiB limit. A zero limit leaves
+no room for even the 5-byte gRPC message prefix.
 
 ### A mirror with the full request can finish after cancellation
 
