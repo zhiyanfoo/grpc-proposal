@@ -387,33 +387,23 @@ publication.
 
 ### Per-RPC mirror state
 
-For an RPC with a mirror plan, `clientStreamWrapper` calls `Plan.Prepare` and
-holds the resulting `*mirroring.Pending` while the selected route's filters run.
-If a filter finishes the RPC before creating the primary `clientStream`, the
-wrapper calls `Abandon` to release the pending references. Caller cancellation
-and channel shutdown can also abandon the plan.
+While the route’s request filters run, gRPC holds a cluster reference for each
+selected mirror. If a filter finishes the RPC before creating the primary
+stream, gRPC releases those references. Caller cancellation or channel shutdown
+can also release them before the mirrors start.
 
-During construction, the primary `clientStream` calls `Pending.Start` with
-the context passed through the filters. If the plan was abandoned, `Start`
-returns nil. Otherwise it starts each destination once with its own copy of
-the outgoing metadata and returns one `*mirroring.Controller` to the primary
-stream. Each `mirroring.Stream` in `internal/mirroring` owns one mirror's request queue,
-cancellation state, and destination reference. The primary forwards messages
-and the end of its request stream to the controller before entering its retry
-path, so replaying a primary attempt cannot duplicate a mirrored message.
+When the primary stream is created, it starts one worker per pending mirror
+using the context passed through the filters. Each mirror gets its own copy of
+the outgoing metadata, its own write queue, and independent cancellation.
+The primary queues messages and the end of the request before retry handling,
+so primary retries cannot duplicate mirrored messages.
 
-The top-level `grpc` package copies the primary's call settings and launches
-one worker per destination. It applies the mirror policy to the request
-authority before picking a transport. The mirror uses that value as an xDS
-host rewrite and disables the primary route's `auto_host_rewrite`. A load
-balancer that explicitly supplies `:authority` during the mirror pick can
-still override it.
-
-Each worker uses a single `csAttempt` to pick a transport and open a stream.
-Mirrors use fail-fast picking even when the primary enables wait-for-ready.
-The worker writes queued messages through the existing client send path while
-a concurrent reader drains responses with a discard codec. When the attempt
-and reader finish, the worker releases the destination reference.
+Each mirror uses the primary’s call settings but makes a single fail-fast
+attempt even when the primary uses wait-for-ready. gRPC applies the mirror
+policy’s authority settings with `auto_host_rewrite` disabled. The load balancer
+can still supply an explicit `:authority`. The worker sends queued messages in
+order, discards responses as they arrive, and releases the cluster reference
+when it finishes.
 
 #### Mirror queue memory
 
