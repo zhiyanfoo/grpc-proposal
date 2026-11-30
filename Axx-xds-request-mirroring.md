@@ -38,7 +38,9 @@ often to select it, and how to modify the mirrored request.
 | [`trace_sampled`](#trace_sampled) | Ignored | Controls trace sampling for the mirrored request in Envoy. |
 | [`stat_prefix`](#stat_prefix) | Ignored | Supplies a prefix for Envoy’s per-policy mirror statistics. |
 
-gRPC skips individual fields marked **Ignored** and skips the entire mirror policy when it uses an **Unsupported** destination such as `cluster_header`.
+gRPC treats a field marked **Ignored** as if it were absent and still applies
+the rest of the mirror policy. If the policy specifies an **Unsupported**
+destination such as `cluster_header`, gRPC skips the entire policy.
 
 #### `cluster`
 
@@ -128,15 +130,14 @@ Applications can group mirror metrics by destination using the optional
 
 This route selects 10% of RPCs to `primary-cluster` for mirroring to
 `shadow-cluster`. Each mirrored request keeps the original authority and
-receives the three listed header mutations. The virtual host sets a 2 MiB
-limit for each mirror’s write queue. This route overrides it with 256 KiB.
+receives the three listed header mutations. This route lowers the default
+1 MiB limit to 256 KiB for each mirror’s write queue.
 
 ```yaml
 name: service-routes
 virtual_hosts:
   - name: service
     domains: ["*"]
-    request_body_buffer_limit: 2097152 # 2 MiB
     routes:
       - match:
           prefix: "/"
