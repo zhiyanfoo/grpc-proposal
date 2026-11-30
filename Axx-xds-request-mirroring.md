@@ -190,10 +190,6 @@ start even if it still needs to establish a connection.
 I chose this because buffering during discovery could accumulate requests
 across many RPCs, each with its own queue and byte limit.
 
-In prototype testing, when the primary and mirror cluster configurations
-were available alongside the route configuration, we saw no requests
-dropped due to discovery.
-
 I'm open to revisiting this decision. Once a mirror is selected, its queue
 already allows for temporary delays in writing the request.
 
