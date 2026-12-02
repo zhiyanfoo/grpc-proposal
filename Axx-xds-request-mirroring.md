@@ -1,24 +1,25 @@
-Axx: xDS request mirroring
+Axx: xDS request mirroring with asynchronous mirror workers
 ----
 * Author(s): TBD
 * Approver: TBD
 * Status: Draft
 * Implemented in: Go (prototype)
-* Last updated: 2026-11-30
+* Last updated: 2026-12-02
 * Discussion at: TBD
 
 ## Abstract
 
-We are adding support for traffic-mirroring via xDS. We propose supporting mirroring for both
-unary RPCs and bidirectional streaming RPCs.
+This proposal adds xDS request mirroring for unary and streaming RPCs. The
+client sends each selected mirror a copy of the request. The primary RPC
+can proceed while a mirror connects, writes the request, or waits for a
+response.
 
 ## Background
 
 The xDS protocol already supports traffic mirroring [specification](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto.html#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy).
 
-The mirroring policy is best-effort. The mirrored requests are fire-and-forget and not retried.
-Mirrored responses are not returned to the application. This limits the impact of mirroring on
-the primary request path,
+Mirroring is best effort. The application receives the primary response.
+gRPC discards mirror responses and makes at most one attempt per mirror.
 
 ## Proposal
 
@@ -126,12 +127,33 @@ and [A102 proto validation](A102-xds-grpc-service.md#grpcservice-proto-validatio
 Applications can group mirror metrics by destination using the optional
 `grpc.mirror.cluster` label. [Mirror lifecycle metrics](#mirror-lifecycle-metrics)
 
-### Example configuration
+### Configuring the streaming mirror queue in grpc-go
+
+`WithMaxPendingMessagesPerMirrorStream` sets how many outgoing messages can
+wait on each mirrored client-streaming or bidirectional RPC. The default of
+four gives the mirror room to absorb short delays while keeping the number of
+payloads it can retain small. The memory cost depends on message size and how
+many mirrors are active at once. Applications can lower the limit for large
+messages or raise it to accommodate bursts. See the
+[streaming queue experiment](#addendum-streaming-queue-experiment).
+
+This example allows 16 pending messages per mirror stream on the channel.
+
+```go
+conn, err := grpc.NewClient("xds:///payments",
+    grpc.WithTransportCredentials(creds),
+    grpc.WithMaxPendingMessagesPerMirrorStream(16),
+)
+```
+
+A nonpositive value selects the default. Unary and server-streaming RPCs
+send a single request message, so they use at most one slot.
+
+### Example xDS configuration
 
 This route selects 10% of RPCs to `primary-cluster` for mirroring to
 `shadow-cluster`. Each mirrored request keeps the original authority and
-receives the three listed header mutations. This route lowers the default
-1 MiB limit to 256 KiB for each mirror’s write queue.
+receives the three listed header mutations.
 
 ```yaml
 name: service-routes
@@ -141,7 +163,6 @@ virtual_hosts:
     routes:
       - match:
           prefix: "/"
-        request_body_buffer_limit: 262144 # 256 KiB
         route:
           cluster: primary-cluster
           request_mirror_policies:
@@ -167,15 +188,10 @@ virtual_hosts:
 
 ## Design principles
 
-The design decisions are based on the following principles:
-
-* Faults on the mirrored path should not affect primary requests
-* Mirror destinations are isolated for one another. If one mirror is slow,
-  unavailable, or exceeds its buffer budget, the other selected mirrors should continue
-  independently
-* Requests on the mirrored path are best effort. It is ok to drop requests if it means lower
-  resource usage.
-
+* The primary can send each message as soon as its own transport is ready.
+* Each selected mirror progresses independently. A slow or failed mirror
+  affects only its own copy of the RPC.
+* Mirror delivery is best effort. gRPC can drop a mirror when it falls behind.
 
 ## Design decisions
 
@@ -187,43 +203,33 @@ skips that destination for this RPC. A later update can make it eligible for
 subsequent RPCs. Once the cluster configuration is available, a mirror can
 start even if it still needs to establish a connection.
 
-I chose this because buffering during discovery could accumulate requests
-across many RPCs, each with its own queue and byte limit.
+### Mirror writes run independently
 
-I'm open to revisiting this decision. Once a mirror is selected, its queue
-already allows for temporary delays in writing the request.
+The primary hands each serialized message to a worker for each selected
+destination and continues with its own send. For a unary RPC, the worker
+holds the single request until it can write it.
 
-### Each mirror has its own bounded write queue
+### Streaming mirrors queue pending messages
 
-On a streaming RPC, the caller can send the next message while the mirror is
-still connecting or writing an earlier message. For example, if the mirror
-backend reads requests slowly, transport flow control can stall that write.
-Writing to the mirror inline would make the primary send wait too.
+A caller can send its next message while a mirror is still writing the previous one. Even
+healthy servers vary in how quickly they respond. For example, on a bidirectional RPC, the
+primary may reply and the caller may send more messages while the mirror backend is still
+preparing its response. If the mirror backend reads its next message only after responding, its
+transport window can fill and stall the mirror worker’s writes. The queue absorbs these short
+delays so the worker can catch up and deliver the pending messages in order. In the
+[streaming queue experiment](#addendum-streaming-queue-experiment), allowing even one
+message to wait reduced dropped mirror streams from 86 to 52 out of 300.
 
-The primary queues each message for its mirrors and proceeds with its own
-send. Each mirror has a worker that writes queued messages in order. If the
-next message would exceed a mirror's byte limit, gRPC cancels only that
-mirror. A unary mirror uses the same queue so its single message can wait
-for a connection. [Mirror queue memory](#mirror-queue-memory)
+The client can configure how many data messages may wait per worker.
+A larger queue can absorb a longer burst. A smaller queue limits how many
+messages a lagging mirror can retain. If another message arrives when the
+queue is full, gRPC cancels that mirror and drops its pending messages. This
+keeps the backend from treating a stream with a missing message as complete.
 
-I also considered changing the transport writer to support non-blocking
-writes and drop a mirror when its buffers fill. Both approaches need a byte
-limit. Keeping the queue with each mirror lets the existing transport writer
-serve primary and mirror streams without changes.
-
-
-#### `request_body_buffer_limit` sets the queue limit
-
-I'm open to modifiying the xds protocol to include a different field for modifying the streaming
-queue buffers, but given the current spec, utilizing `request_body_buffer_limit`. I'm also open
-to starting with a hardcoded value, with non-xds configuration for overriding (or even starting
-with a large buffer size with no overrides).
-
-As with the [RDS retry policy](A44-xds-retry.md#workflow-of-xds-retry),
-`request_body_buffer_limit` on the matched `Route` takes precedence over
-the `VirtualHost` value, even when the route explicitly sets it to `0`.
-If both omit the field, each mirror gets a 1 MiB limit. A zero limit leaves
-no room for even the 5-byte gRPC message prefix.
+The limit counts messages waiting to be written. As soon as the mirror worker
+takes a message, another can use its slot. Closing the request stream needs
+no slot, so the worker can send the remaining messages in order and then
+close the mirror’s send side.
 
 ### A mirror with the full request can finish after cancellation
 
@@ -234,9 +240,9 @@ has the complete request may finish independently, even if it is still waiting
 for a connection.
 
 Because gRPC observes cancellation asynchronously, a mirror may start after
-the caller cancels. If the mirror queues the complete request before gRPC
-observes cancellation for that mirror, it may still send the request and
-finish. Both outcomes are permitted.
+the caller cancels. If the primary hands off the complete request before gRPC
+observes cancellation for that mirror, the worker may still send the request
+and finish. Both outcomes are permitted.
 
 **Unary RPCs.** Once the mirror has its copy of the single request message,
 it can finish even if the caller cancels while waiting for a response or the
@@ -254,21 +260,46 @@ Each mirror keeps the original RPC's absolute deadline. If the RPC has no
 deadline, the mirror has none either. Closing the channel cancels every
 unfinished mirror.
 
-As a note this behaviour is similar to Envoy's implementation. Envoy uses request completion to
-make the same cancellation decision. Its router stops tracking a shadow after forwarding the end
-of the request. If the downstream stream is destroyed earlier, the router cancels the shadows it
-still tracks.
-
+Envoy also uses request completion to decide which mirrors to cancel. Its
+router stops tracking a shadow after forwarding the end of the request. If
+the downstream stream ends earlier, the router cancels the shadows it still
+tracks.
 
 ### Each mirror policy is sampled independently
 
-Unlike the envoy implementation, we sample whether or not a request should hit a mirror
-independently. There's an [open issue](https://github.com/envoyproxy/envoy/issues/49342) discussing whether this is desirable behaviour in envoy.
+gRPC samples each mirror policy independently. Envoy tracks its sampling
+behavior in [issue #49342](https://github.com/envoyproxy/envoy/issues/49342).
 
 ### Each mirror gets at most one attempt
 
 Each selected mirror gets at most one attempt. Retrying the primary RPC
 neither launches another mirror nor replays messages into an existing one.
+
+### Memory usage during failures
+
+If discovery has no usable cluster for a mirror, gRPC skips it before taking
+a reference to the request payload. Once a mirror starts, the point where it
+stalls determines what it keeps in memory.
+
+- **Waiting to connect or write.** A mirror can keep the serialized payload
+  alive after the primary finishes. The primary and its mirrors share those
+  bytes. A stalled unary mirror can hold its single request. A streaming
+  mirror can hold several messages, including the one currently being written.
+  When the mirror fails, it releases queued payloads and the writer releases
+  its reference when the write returns.
+- **Waiting for a response.** Once the request has been written, the mirror
+  releases its references to the request payloads. Its worker, context, and
+  transport stream can remain active. If the original RPC has no deadline, a
+  backend that never finishes responding can keep that state alive until the
+  channel closes or the transport fails.
+
+During an outage, new RPCs can start mirrors while earlier ones are still
+pending. Total memory usage therefore depends on how many mirror RPCs overlap,
+the size of their messages, and where they stall. We’re open to implementing
+a mirror-specific deadline to bound how long a mirror can stay active and a
+per-channel cap on pending mirror RPCs to bound how many can accumulate.
+Ideally, the xDS specification would define both options so operators could
+configure them through the control plane without changing client configuration.
 
 ## Implementation overview
 
@@ -292,8 +323,8 @@ When the filter chain creates the primary `clientStream`, the stream claims
 the pending plan if it is still available. It starts one worker per
 destination and owns one controller for all active mirrors.
 
-The primary stream uses this controller to hand off messages to the mirror
-workers asynchronously. If the mirror buffers are exceeded the requests are dropped.
+The primary stream hands each serialized message to the controller and
+continues with its own send. Each worker writes to its mirror independently.
 
 ## Implementation details
 
@@ -305,8 +336,7 @@ any substantial differences in C-core.
 In grpc-go, `xdsresource.RouteConfigUpdate`, `xdsresource.VirtualHost`, and
 `xdsresource.Route` each store a list of parsed mirror policies. These
 lists come from `request_mirror_policies` on `RouteConfiguration`,
-`VirtualHost`, and `RouteAction`, respectively. The virtual host and route
-also retain the optional request body buffer limit.
+`VirtualHost`, and `RouteAction`, respectively.
 
 ```go
 type RequestMirrorPolicy struct {
@@ -328,14 +358,12 @@ type RouteConfigUpdate struct {
 
 type VirtualHost struct {
     // Existing fields...
-    RequestMirrorPolicies  []*RequestMirrorPolicy
-    RequestBodyBufferLimit *uint64
+    RequestMirrorPolicies []*RequestMirrorPolicy
 }
 
 type Route struct {
     // Existing fields...
-    RequestMirrorPolicies  []*RequestMirrorPolicy
-    RequestBodyBufferLimit *uint64
+    RequestMirrorPolicies []*RequestMirrorPolicy
 }
 ```
 
@@ -360,8 +388,7 @@ in the xDS configuration. It checks the route's `RouteAction` first, then
 the `VirtualHost`, then the `RouteConfiguration`. If all three lists are
 empty, the route has no mirrors. If the chosen list contains only unsupported
 `cluster_header` policies, the route also has no mirrors. That list still
-overrides its parent. The resolver stores the effective policies and the
-independently resolved buffer limit on the route.
+overrides its parent. The resolver stores the effective policies on the route.
 [Envoy policy inheritance](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route.proto.html#envoy-v3-api-field-config-route-v3-routeconfiguration-request-mirror-policies)
 
 `SelectConfig` picks the primary cluster using the route's existing weighted
@@ -370,8 +397,8 @@ and checks the sampled destination against this RPC's discovery snapshot
 and the resolver's active cluster entries.
 
 The resolver passes a `*mirroring.Plan` to the RPC layer in
-`RPCConfig.Mirroring`. The plan contains the per-mirror byte limit and, for
-each admitted destination, a cluster reference, authority settings, and
+`RPCConfig.Mirroring`. For each admitted destination, the plan contains
+a cluster reference, authority settings, and
 ordered header mutations. If no destination is admitted, the plan is nil.
 Primary retries reuse the original selection. Configuration updates apply
 to subsequent RPCs.
@@ -405,25 +432,6 @@ can still supply an explicit `:authority`. The worker sends queued messages in
 order, discards responses as they arrive, and releases the cluster reference
 when it finishes.
 
-#### Mirror queue memory
-
-Each mirror starts with an empty queue. The 1 MiB default is a limit on
-pending bytes. The queue allocates entries as messages arrive. A unary mirror
-queues its single request, marked as the last message. A streaming mirror can
-queue several messages while an earlier write is pending.
-
-The primary and its mirrors share the same serialized payload bytes,
-including when compression is enabled. Each mirror counts the payload's
-wire length plus the 5-byte gRPC prefix while the message waits in its
-queue. Removing a message for writing immediately makes that space
-available. The writer keeps its payload reference until the write returns.
-Discarding a queued message releases its reference immediately.
-
-Each mirror has one writer, so it can hold one message in addition to a
-full queue. With the default limit, up to 1 MiB of framed messages can
-wait behind a single write of up to 1 MiB. A single message must still
-fit the queue limit to be admitted. Transport buffers are outside this
-budget.
 
 ## Observability
 
@@ -442,7 +450,7 @@ expose cluster resource names and their associated cardinality.
 | `grpc.client.mirror.no_usable_cluster` | Counter | `{mirror}` | Sampled mirrors that the resolver could not start because it lacked a usable cluster. The required label `grpc.mirror.skip_reason` identifies why. |
 | `grpc.client.mirror.started` | Counter | `{mirror}` | Mirror executions launched, including executions that fail before creating an RPC attempt or transport stream. |
 | `grpc.client.mirror.duration` | Histogram | `s` | Time from worker launch through attempt completion and release of the destination reference. Includes the required labels `grpc.status` and `grpc.mirror.result`. |
-| `grpc.client.mirror.queue_peak_bytes` | Histogram | `By` | Largest total size of framed messages waiting in the mirror queue, recorded when the mirror finishes. A message stops counting when the writer removes it. |
+| `grpc.client.mirror.queue_peak_bytes` | Histogram | `By` | Peak total size of framed messages waiting for the mirror worker, recorded when the mirror finishes. A message stops counting when the worker takes it for writing. |
 
 The counter names follow [Envoy’s mirror policy statistics](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter.html#config-http-filters-router-mirror-stats)
 and gRPC’s [`grpc.client.attempt.started`](A66-otel-stats.md#client-per-attempt-instruments).
@@ -454,7 +462,7 @@ RPC before the mirror launches, only `sampled` increments. A mirror that
 starts reports duration and peak queue bytes when it finishes.
 
 For the duration histogram, `grpc.mirror.result` is `buffer_limit` when the
-local queue limit ends the mirror. All other outcomes use `completed`,
+arrival of a data message at a full queue ends the mirror. All other outcomes use `completed`,
 including RPC failures. The `grpc.status` label records the terminal status.
 
 The `grpc.mirror.skip_reason` label will have these fixed values:
@@ -472,3 +480,19 @@ client attempt metrics. Mirror attempt spans carry the same attribute at
 creation and retain the primary call's trace context. Each mirror tracks its
 own attempt count, so its activity leaves the primary's retry count unchanged.
 Custom grpc-go stats handlers can identify mirrors through `stats.RPCTagInfo.IsMirror`.
+
+## Addendum: Streaming queue experiment
+
+Consider a client uploading a file in chunks. It sends the next chunk as soon as the primary acknowledges the previous one. The queue is meant to absorb normal variation in response times. Even a healthy mirror can briefly fall behind when a few chunks take longer to process due to natural variance. If the mirror falls behind long enough for its transport write to stall, the next chunk can arrive while the mirror worker is still writing. A queue gives that chunk somewhere to wait while the primary continues. Without a waiting slot, gRPC has to cancel the mirror at that point to avoid delivering a stream with a missing chunk.
+
+We tested this pattern with a bidirectional RPC carrying 128 chunks of 128 KiB each. The primary and mirror ran on separate gRPC servers over loopback with grpc-go’s default HTTP/2 settings. Each server processed one chunk, acknowledged it, then read the next. Both servers independently drew each chunk’s processing delay from the same lognormal distribution (median 1.5 ms, 95th percentile about 5 ms), capped at 20 ms. Either server could finish a given chunk first. The client waited 5 ms after opening each stream before sending its first chunk. We ran three trials of 100 streams per setting, using the same generated delays across settings.
+
+| Mirror behavior | Complete mirror streams |
+|---|---:|
+| Direct handoff (no pending messages) | 214 of 300 (71.3%) |
+| Allow one message to wait | 248 of 300 (82.7%) |
+| Allow up to four messages to wait | 292 of 300 (97.3%) |
+
+A mirror counted as complete only if it received every chunk in order and the RPC finished successfully. All 900 primary uploads completed.
+
+The queue limit is a per-deployment choice. In this example, four waiting slots could keep up to 512 KiB of chunk payloads alive per mirror stream, in addition to the chunk being written. A deployment can choose how much temporary lag to absorb based on its message sizes, how quickly callers send, and how many mirrored streams can be active at once.
