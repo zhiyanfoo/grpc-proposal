@@ -214,9 +214,8 @@ holds the single request until it can write it.
 A caller can send its next message while a mirror is still writing the previous one. Even
 healthy servers vary in how quickly they respond. For example, on a bidirectional RPC, the
 primary may reply and the caller may send more messages while the mirror backend is still
-preparing its response. If the mirror backend reads its next message only after responding, its
-transport window can fill and stall the mirror worker’s writes. The queue absorbs these short
-delays so the worker can catch up and deliver the pending messages in order. In the
+preparing its response. Without a queue, gRPC would have to drop the mirror stream if the worker
+couldn’t write the next message immediately. The queue absorbs these short delays so the worker can catch up and deliver the pending messages in order. In the
 [streaming queue experiment](#addendum-streaming-queue-experiment), allowing even one
 message to wait reduced dropped mirror streams from 86 to 52 out of 300.
 
