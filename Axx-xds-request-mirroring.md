@@ -130,7 +130,7 @@ Applications can group mirror metrics by destination using the optional
 ### Configuring the streaming mirror queue in grpc-go
 
 `WithMaxPendingMessagesPerMirrorStream` sets how many outgoing messages can
-wait on each mirrored client-streaming or bidirectional RPC. The default of
+wait on each mirrored streaming RPC. The default of
 four gives the mirror room to absorb short delays while keeping the number of
 payloads it can retain small. The memory cost depends on message size and how
 many mirrors are active at once. Applications can lower the limit for large
