@@ -290,12 +290,12 @@ HTTP `:authority` values.
 | --- | --- | --- |
 | Default suffix | `my-server-shadow` | `my-custom-authority-shadow` |
 | Suffix disabled | `my-server` | `my-custom-authority` |
-| Mirror policy sets `host_rewrite_literal: my-server-experiment` (shadow suffix automatically disabled) | `my-server-experiment` | `my-server-experiment` |
+| Literal rewrite | `my-server-experiment` | `my-server-experiment` |
 
-To rewrite only the mirror's authority, set `host_rewrite_literal` on the
-mirror policy. For example, setting it to `my-server-experiment` with the
-default channel settings above sends `my-server` to the primary and
-`my-server-experiment` to the mirror.
+The **Literal rewrite** row sets `host_rewrite_literal: my-server-experiment`
+on the mirror policy, which automatically disables the shadow suffix. With
+the default channel settings above, the primary receives `my-server` and
+the mirror receives `my-server-experiment`.
 
 With `host_rewrite_literal: my-routed-server` on the primary route, the
 default mirror policy sends `my-routed-server-shadow`.
