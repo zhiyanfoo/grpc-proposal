@@ -354,44 +354,6 @@ default mirror policy sends `my-routed-server-shadow`.
 
 `CallAuthority` is ignored for mirror policies.
 
-### Memory usage during failures
-
-gRPC checks discovery and the
-[per-cluster limit](#limiting-concurrent-mirror-rpcs-per-cluster) before
-starting a worker. If discovery has no usable cluster configuration or
-the cluster has no free slot, gRPC skips the mirror without retaining any
-request payload for it. Once a mirror starts, where it stalls determines
-what it keeps in memory.
-
-- **Waiting to connect or write.** A mirror can keep the serialized payload
-  alive after the primary finishes. The primary and its mirrors share those
-  bytes. A stalled unary mirror can hold its single request. A streaming
-  mirror can hold several messages, including the one currently being written.
-  A stalled worker can keep its queued messages while gRPC drops newer ones.
-  When the mirror fails, it releases queued payloads and the writer releases
-  its reference when the write returns.
-- **Waiting for a response.** Once the request has been written, the mirror
-  releases its references to the request payloads. Its worker, context, and
-  transport stream can remain active. If the mirror has no deadline, a
-  backend that never finishes responding can keep that state alive until the
-  channel closes or the transport fails.
-
-The per-cluster limit is best effort. The limiter checks capacity only
-when reserving a slot. A primary can finish immediately afterward, lowering
-the limit. The limiter never cancels existing mirrors, so a stalled cluster
-can remain above its limit indefinitely.
-
-For example, suppose a burst leaves 40 mirrors running. Four active
-primaries each selected one mirror for the cluster. When three primaries
-finish, the limit drops from 40 to 34. All 40 mirrors keep their slots.
-While the limit stays at 34, gRPC skips new mirrors to that cluster until
-fewer than 34 slots are in use.
-
-These limits cannot guarantee a fixed memory bound. Message sizes vary,
-and each channel tracks its own set of mirror clusters. A
-[mirror timeout](#timeout) limits how long a stalled mirror can hold its
-slot and resources.
-
 ## Implementation overview
 
 The xDS client parses the mirror policies from the route configuration. The
