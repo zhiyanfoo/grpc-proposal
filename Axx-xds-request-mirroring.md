@@ -546,6 +546,7 @@ These metrics are experimental and off by default.
 | ---- | ---- | ---- | ----------- |
 | `grpc.client.mirror.sampled` | Counter | `{mirror}` | Increments once per mirror policy per logical RPC when the policy passes sampling, before the resolver checks discovery. |
 | `grpc.client.mirror.no_usable_cluster` | Counter | `{mirror}` | Sampled mirrors that the resolver could not start because it lacked a usable cluster. |
+| `grpc.client.mirror.admission_rejected` | Counter | `{mirror}` | Increments once per sampled mirror skipped because the cluster has no free mirror RPC slot. |
 | `grpc.client.mirror.started` | Counter | `{mirror}` | Mirror executions launched, including executions that fail before creating an RPC attempt or transport stream. |
 | `grpc.client.mirror.messages_dropped` | Counter | `{message}` | Increments for each request message dropped because its mirror queue is full. |
 | `grpc.client.mirror.duration` | Histogram | `s` | Time from worker launch through attempt completion and release of the destination reference. |
@@ -554,14 +555,21 @@ These metrics are experimental and off by default.
 `sampled` and `started` follow [Envoy’s mirror policy statistics](https://www.envoyproxy.io/docs/envoy/latest/configuration/http/http_filters/router_filter.html#config-http-filters-router-mirror-stats)
 and gRPC’s [`grpc.client.attempt.started`](A66-otel-stats.md#client-per-attempt-instruments).
 
-A policy that misses sampling contributes to none of these counters. A policy
-that passes sampling while discovery is pending increments both `sampled` and
-`no_usable_cluster`. If discovery succeeds but the cluster has no free slot
-or a filter finishes the primary RPC before the mirror launches, only
-`sampled` increments. A mirror that starts reports duration and peak queue
-bytes when it finishes. gRPC counts message drops as they occur, including
-on mirrors that are still active. If two mirrors drop the same request
-message, each drop counts separately.
+A policy that passes sampling increments `sampled` once. What happens next
+determines which other counters increment.
+
+- If discovery has no usable cluster, gRPC increments `no_usable_cluster`.
+- If the [per-cluster limit](#limiting-concurrent-mirror-rpcs-per-cluster)
+  prevents the mirror from starting, gRPC increments `admission_rejected`.
+  Two policies rejected for the same cluster count as two rejections.
+- If a filter finishes the primary RPC before gRPC attempts to reserve a
+  slot, only `sampled` increments for an eligible mirror.
+- If the mirror starts, gRPC increments `started` and reports duration and
+  peak queue bytes when it finishes.
+
+`messages_dropped` counts individual messages dropped by a running mirror
+because its queue is full. If two mirrors drop the same request message,
+each drop counts separately. A rejected mirror never creates a queue.
 
 #### Metric labels
 
