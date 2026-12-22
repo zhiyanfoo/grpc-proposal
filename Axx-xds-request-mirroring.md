@@ -290,7 +290,7 @@ HTTP `:authority` values.
 | --- | --- | --- |
 | Default suffix | `my-server-shadow` | `my-custom-authority-shadow` |
 | Suffix disabled | `my-server` | `my-custom-authority` |
-| Literal `my-server-experiment` (shadow suffix automatically disabled) | `my-server-experiment` | `my-server-experiment` |
+| Mirror policy sets `host_rewrite_literal: my-server-experiment` (shadow suffix automatically disabled) | `my-server-experiment` | `my-server-experiment` |
 
 To rewrite only the mirror's authority, set `host_rewrite_literal` on the
 mirror policy. For example, setting it to `my-server-experiment` with the
