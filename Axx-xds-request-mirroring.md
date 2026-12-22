@@ -355,9 +355,6 @@ continues with its own send. Each worker writes to its mirror independently.
 
 ## Implementation details
 
-This section describes the grpc-go prototype. An addendum is planned for
-any substantial differences in C-core.
-
 ### Parsing mirror policies
 
 In grpc-go, `xdsresource.RouteConfigUpdate`, `xdsresource.VirtualHost`, and
