@@ -436,6 +436,25 @@ and can publish a route while their discovery is pending. A cluster also
 named as a primary destination keeps its usual role as a prerequisite for
 publication.
 
+### Channel connectivity and reporting
+
+A channel can report `READY` even when the cluster selected for a particular
+RPC is unavailable. For example, xDS routes can direct RPCs on the same
+channel to different clusters based on the request path or headers. As
+described in [gRFC A28](https://github.com/grpc/proposal/blob/master/A28-xds-traffic-splitting-and-routing.md#L291-L294),
+the channel aggregates connectivity across child policies. A single ready
+cluster is enough for the channel to report `READY`.
+
+For simplicity, the grpc-go prototype includes mirror-only clusters in this
+aggregation. Excluding them would require the xDS cluster manager to track
+which children serve primary traffic as routes change and count only those
+children when reporting channel connectivity.
+
+As a result, a ready mirror can cause a blocking dial to return successfully
+before any primary cluster is ready. In grpc-go, `grpc.Dial`, `grpc.DialContext`,
+and the `grpc.WithBlock()` option are deprecated. Per-RPC wait-for-ready
+behavior is unchanged.
+
 ### Per-RPC mirror state
 
 While the route’s request filters run, gRPC holds a cluster reference for each
