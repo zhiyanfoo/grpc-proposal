@@ -279,19 +279,12 @@ neither launches another mirror nor replays messages into an existing one.
 
 ### Mirror authority follows Envoy's rewrite semantics
 
-gRPC follows Envoy's order for setting the mirror's HTTP `:authority`.
+The mirror policy applies to the channel authority after any primary route
+literal rewrite. This follows Envoy's mirror authority rules.
 [Envoy mirror policy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto.html#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy)
 
-1. **Choose the authority to copy.** Start with the channel authority. For
-   `xds:///my-server`, this is typically `my-server`. Setting
-   `grpc.WithAuthority("my-custom-authority")` makes it `my-custom-authority`.
-   A `host_rewrite_literal` on the primary route takes precedence.
-2. **Apply the mirror policy.** A `host_rewrite_literal` on the mirror policy
-   replaces the copied authority. Otherwise, append `-shadow` to the host
-   portion by default, or send the copied value as-is when
-   `disable_shadow_host_suffix_append` is `true`.
-
-For a primary route with no literal rewrite, the mirror sends these values.
+For `xds:///my-server` with no primary route rewrite, the mirror sends these
+HTTP `:authority` values.
 
 | Mirror policy | Channel default | `grpc.WithAuthority("my-custom-authority")` |
 | --- | --- | --- |
@@ -300,8 +293,7 @@ For a primary route with no literal rewrite, the mirror sends these values.
 | Literal `my-server-experiment` | `my-server-experiment` | `my-server-experiment` |
 
 With `host_rewrite_literal: my-routed-server` on the primary route, the
-default mirror policy sends `my-routed-server-shadow`. Disabling the suffix
-on the mirror policy sends `my-routed-server`.
+default mirror policy sends `my-routed-server-shadow`.
 
 `CallAuthority` is ignored for mirror policies.
 
