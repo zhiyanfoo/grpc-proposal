@@ -26,12 +26,13 @@ gRPC discards mirror responses and makes at most one attempt per mirror.
 ### `RequestMirrorPolicy` configuration
 
 Each entry in `request_mirror_policies` specifies a mirror destination, how
-often to select it, and how to modify the mirrored request.
+often to select it, how to modify the mirrored request, and an optional timeout.
 
 | Field | Proposed gRPC support | Overview |
 | --- | --- | --- |
 | [`cluster`](#cluster) | Supported | Names the destination cluster for mirrored RPCs. |
 | [`runtime_fraction`](#runtime_fraction) | Partial | Sets the probability of selecting this mirror. Defaults to 100% when omitted. |
+| [`timeout`](#timeout) | Partial | Limits the lifetime of a mirrored RPC without extending the primary RPC’s deadline. |
 | [`disable_shadow_host_suffix_append`](#disable_shadow_host_suffix_append) | Supported | Disables the default `-shadow` suffix on the mirrored request’s authority. |
 | [`host_rewrite_literal`](#host_rewrite_literal) | Supported | Sets the mirrored request’s authority to an exact value. |
 | [`request_headers_mutations`](#request_headers_mutations) | Partial | Removes, appends, or overwrites request headers in the configured order. |
@@ -60,6 +61,26 @@ RPC. gRPC ignores `runtime_fraction.runtime_key`.
 gRPC evaluates each policy independently, once per logical RPC. The decision
 applies to the entire stream. Primary retries reuse the decision without
 starting additional mirrors.
+
+#### `timeout`
+
+Set `timeout` to limit how long a mirrored RPC can remain active. The mirror
+must finish before its timeout expires or the primary RPC’s deadline passes,
+whichever comes first. For example, if the primary RPC has 10 seconds
+remaining and the mirror timeout is 2 seconds, the mirror has 2 seconds to
+complete.
+
+Omitting `timeout` or setting it to zero preserves the primary RPC’s deadline.
+In either case, if the primary has no deadline, the mirror has none either.
+A negative or invalid duration causes gRPC to reject the route configuration.
+
+When the timeout expires, gRPC cancels that mirror. The primary RPC and other
+mirrors continue unaffected.
+
+gRPC follows [Envoy’s timeout semantics](https://github.com/envoyproxy/envoy/pull/49153)
+with one exception. If the primary RPC has an earlier deadline, the mirror
+respects that deadline. A mirror policy cannot extend or disable the primary
+RPC’s deadline.
 
 #### `disable_shadow_host_suffix_append`
 
@@ -257,9 +278,8 @@ cancels the mirror. Once the caller finishes sending (for example, with
 `CloseSend()` in Go) and gRPC queues that end-of-stream signal for the mirror,
 the mirror may finish independently.
 
-Each mirror keeps the original RPC's absolute deadline. If the RPC has no
-deadline, the mirror has none either. Closing the channel cancels every
-unfinished mirror.
+Each mirror inherits the primary RPC’s deadline, if any. A [mirror timeout](#timeout)
+can impose an earlier deadline. Closing the channel cancels every unfinished mirror.
 
 Envoy also uses request completion to decide which mirrors to cancel. Its
 router stops tracking a shadow after forwarding the end of the request. If
@@ -316,17 +336,16 @@ stalls determines what it keeps in memory.
   its reference when the write returns.
 - **Waiting for a response.** Once the request has been written, the mirror
   releases its references to the request payloads. Its worker, context, and
-  transport stream can remain active. If the original RPC has no deadline, a
+  transport stream can remain active. If the mirror has no deadline, a
   backend that never finishes responding can keep that state alive until the
   channel closes or the transport fails.
 
 During an outage, new RPCs can start mirrors while earlier ones are still
 pending. Total memory usage therefore depends on how many mirror RPCs overlap,
-the size of their messages, and where they stall. We’re open to implementing
-a mirror-specific deadline to bound how long a mirror can stay active and a
+the size of their messages, and where they stall. A [mirror timeout](#timeout)
+limits how long each mirror can stay active. We’re open to implementing a
 per-channel cap on pending mirror RPCs to bound how many can accumulate.
-Ideally, the xDS specification would define both options so operators could
-configure them through the control plane without changing client configuration.
+Ideally, operators could configure this cap through xDS.
 
 ## Implementation overview
 
@@ -422,8 +441,8 @@ and the resolver's active cluster entries.
 
 The resolver passes a `*mirroring.Plan` to the RPC layer in
 `RPCConfig.Mirroring`. For each admitted destination, the plan contains
-a cluster reference, authority settings, and
-ordered header mutations. If no destination is admitted, the plan is nil.
+a cluster reference, authority settings, ordered header mutations, and an
+optional timeout. If no destination is admitted, the plan is nil.
 Primary retries reuse the original selection. Configuration updates apply
 to subsequent RPCs.
 [A31 config selector](A31-xds-timeout-support-and-config-selector.md)
