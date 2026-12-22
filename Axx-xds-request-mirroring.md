@@ -65,8 +65,11 @@ starting additional mirrors.
 
 By default, gRPC appends `-shadow` to the host portion of the request
 authority, preserving the port. For example, `payments:443` becomes
-`payments-shadow:443`. Setting this field to `true` preserves `payments:443`
-unless the mirror policy also specifies a literal rewrite.
+`payments-shadow:443`. When this field is `true` and the policy has no
+`host_rewrite_literal`, gRPC uses the mirror transport's normal authority
+selection. For example, with no application authority override, a mirror
+resolver that supplies `payments-test.example.com` as the server name
+yields `:authority: payments-test.example.com`.
 
 #### `host_rewrite_literal`
 
@@ -152,8 +155,8 @@ send a single request message, so they use at most one slot.
 ### Example xDS configuration
 
 This route selects 10% of RPCs to `primary-cluster` for mirroring to
-`shadow-cluster`. Each mirrored request keeps the original authority and
-receives the three listed header mutations.
+`shadow-cluster`. Each mirrored request uses the authority selected for the
+mirror transport and receives the three listed header mutations.
 
 ```yaml
 name: service-routes
@@ -428,8 +431,10 @@ so primary retries cannot duplicate mirrored messages.
 
 Each mirror uses the primary’s call settings but makes a single fail-fast
 attempt even when the primary uses wait-for-ready. gRPC applies the mirror
-policy’s authority settings with `auto_host_rewrite` disabled. The load balancer
-can still supply an explicit `:authority`. The worker sends queued messages in
+policy’s authority settings with `auto_host_rewrite` disabled. If the policy
+specifies neither a literal rewrite nor the shadow suffix, the mirror uses
+normal authority selection for its own transport. The load balancer can
+still supply an explicit `:authority`. The worker sends queued messages in
 order, discards responses as they arrive, and releases the cluster reference
 when it finishes.
 
