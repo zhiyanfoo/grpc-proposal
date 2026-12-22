@@ -4,7 +4,7 @@ Axx: xDS request mirroring with asynchronous mirror workers
 * Approver: TBD
 * Status: Draft
 * Implemented in: Go (prototype)
-* Last updated: 2026-12-02
+* Last updated: 2026-12-22
 * Discussion at: TBD
 
 ## Abstract
@@ -212,8 +212,8 @@ virtual_hosts:
 ## Design principles
 
 * The primary can send each message as soon as its own transport is ready.
-* Each selected mirror progresses independently. A slow or failed mirror
-  affects only its own copy of the RPC.
+* A slow or failed mirror does not block the primary or consume capacity
+  in other mirror clusters.
 * Mirror delivery is best effort.
 
 ## Design decisions
@@ -228,9 +228,9 @@ start even if it still needs to establish a connection.
 
 ### Mirror writes run independently
 
-The primary hands each serialized message to a worker for each selected
-destination and continues with its own send. For a unary RPC, the worker
-holds the single request until it can write it.
+The primary hands each serialized message to each active mirror worker
+and continues with its own send. For a unary RPC, the worker holds the
+single request until it can write it.
 
 ### Streaming mirrors queue pending messages
 
@@ -253,6 +253,28 @@ The limit counts messages waiting to be written. As soon as the mirror worker
 takes a message, another can use its slot. Closing the request stream needs
 no slot, so the worker can send the remaining messages in order and then
 close the mirror’s send side.
+
+### Limiting concurrent mirror RPCs per cluster
+
+The queue limits how many messages can wait on one mirror. If a backend
+never responds, each new primary RPC can still leave another mirror worker
+waiting indefinitely. To limit how many workers accumulate, each grpc-go
+channel uses a `ClusterLimiter` to decide which mirrors can start.
+
+All routes and policies on the channel that mirror to the same xDS cluster
+share a pool of slots. The limit is **32 slots plus 2 per active primary
+RPC** configured to mirror to that cluster. The 32 base slots accommodate
+mirrors that take longer than their primaries. The grpc-go prototype
+hardcodes both values for now.
+
+Each primary counts once per cluster, even if several policies name that
+cluster or none pass sampling. If two policies select the same cluster,
+each mirror needs its own slot.
+
+Before starting a worker, gRPC tries to reserve a slot. At capacity, gRPC
+skips the new mirror without waiting or retrying. The primary and mirrors
+to other clusters continue independently. Each worker holds its slot until
+cleanup, even if its primary finishes first.
 
 ### A mirror can finish independently after the request ends
 
@@ -323,9 +345,12 @@ default mirror policy sends `my-routed-server-shadow`.
 
 ### Memory usage during failures
 
-If discovery has no usable cluster for a mirror, gRPC skips it before taking
-a reference to the request payload. Once a mirror starts, the point where it
-stalls determines what it keeps in memory.
+gRPC checks discovery and the
+[per-cluster limit](#limiting-concurrent-mirror-rpcs-per-cluster) before
+starting a worker. If discovery has no usable cluster configuration or
+the cluster has no free slot, gRPC skips the mirror without retaining any
+request payload for it. Once a mirror starts, where it stalls determines
+what it keeps in memory.
 
 - **Waiting to connect or write.** A mirror can keep the serialized payload
   alive after the primary finishes. The primary and its mirrors share those
@@ -340,12 +365,20 @@ stalls determines what it keeps in memory.
   backend that never finishes responding can keep that state alive until the
   channel closes or the transport fails.
 
-During an outage, new RPCs can start mirrors while earlier ones are still
-pending. Total memory usage therefore depends on how many mirror RPCs overlap,
-the size of their messages, and where they stall. A [mirror timeout](#timeout)
-limits how long each mirror can stay active. We’re open to implementing a
-per-channel cap on pending mirror RPCs to bound how many can accumulate.
-Ideally, operators could configure this cap through xDS.
+The per-cluster limit is best effort. The limiter checks capacity only
+when reserving a slot. A primary can finish immediately afterward, lowering
+the limit. The limiter never cancels existing mirrors, so a stalled cluster
+can remain above its limit indefinitely.
+
+For example, suppose a burst leaves 40 mirrors running with four primaries
+still active. When three primaries finish, the limit drops from 40 to 34.
+All 40 mirrors keep their slots. While the limit stays at 34, gRPC skips
+new mirrors to that cluster until fewer than 34 slots are in use.
+
+These limits cannot guarantee a fixed memory bound. Message sizes vary,
+and each channel tracks its own set of mirror clusters. A
+[mirror timeout](#timeout) limits how long a stalled mirror can hold its
+slot and resources.
 
 ## Implementation overview
 
@@ -357,8 +390,10 @@ balancer entries in the generated service config.
 For each outgoing RPC, the resolver samples each mirror policy on the matched
 route independently. A sampled destination is eligible if the RPC's xDS
 snapshot contains a usable cluster configuration and the resolver has an
-active entry for that cluster. The resolver puts all eligible destinations
-in one plan in `RPCConfig.Mirroring`. If none qualify, the field is nil.
+active entry for that cluster. The resolver puts the eligible destinations
+and the set of configured mirror clusters in `RPCConfig.Mirroring`. The
+limiter counts the primary for each configured cluster even when no
+destination qualifies.
 
 After route selection, the stream wrapper holds the plan
 while the selected route's request filters run. If a filter finishes the RPC
@@ -366,8 +401,8 @@ before creating the primary `clientStream`, the wrapper releases the pending
 cluster references.
 
 When the filter chain creates the primary `clientStream`, the stream claims
-the pending plan if it is still available. It starts one worker per
-destination and owns one controller for all active mirrors.
+the pending plan if it is still available. It starts one worker for each
+destination that obtains a slot and owns one controller for all active mirrors.
 
 The primary stream hands each serialized message to the controller and
 continues with its own send. Each worker writes to its mirror independently.
@@ -440,9 +475,9 @@ and checks the sampled destination against this RPC's discovery snapshot
 and the resolver's active cluster entries.
 
 The resolver passes a `*mirroring.Plan` to the RPC layer in
-`RPCConfig.Mirroring`. For each admitted destination, the plan contains
-a cluster reference, authority settings, ordered header mutations, and an
-optional timeout. If no destination is admitted, the plan is nil.
+`RPCConfig.Mirroring`. The plan lists each configured mirror cluster once.
+For each eligible destination, it also contains a cluster reference,
+authority settings, ordered header mutations, and an optional timeout.
 Primary retries reuse the original selection. Configuration updates apply
 to subsequent RPCs.
 [A31 config selector](A31-xds-timeout-support-and-config-selector.md)
@@ -481,9 +516,11 @@ selected mirror. If a filter finishes the RPC before creating the primary
 stream, gRPC releases those references. Caller cancellation or channel shutdown
 can also release them before the mirrors start.
 
-When the primary stream is created, it starts one worker per pending mirror
-using the context passed through the filters. Each mirror gets its own copy of
-the outgoing metadata, its own write queue, and independent cancellation.
+When the primary stream is created, gRPC reserves a slot for each pending
+mirror or releases its cluster reference if the cluster is at capacity.
+Each admitted mirror starts a worker using the context passed through the
+filters. It gets its own copy of the outgoing metadata, its own write queue,
+and independent cancellation.
 The primary queues messages and the end of the request before retry handling,
 so primary retries cannot duplicate mirrored messages.
 
@@ -514,11 +551,12 @@ and gRPC’s [`grpc.client.attempt.started`](A66-otel-stats.md#client-per-attemp
 
 A policy that misses sampling contributes to none of these counters. A policy
 that passes sampling while discovery is pending increments both `sampled` and
-`no_usable_cluster`. If discovery succeeds but a filter finishes the primary
-RPC before the mirror launches, only `sampled` increments. A mirror that
-starts reports duration and peak queue bytes when it finishes. gRPC counts
-message drops as they occur, including on mirrors that are still active. If
-two mirrors drop the same request message, each drop counts separately.
+`no_usable_cluster`. If discovery succeeds but the cluster has no free slot
+or a filter finishes the primary RPC before the mirror launches, only
+`sampled` increments. A mirror that starts reports duration and peak queue
+bytes when it finishes. gRPC counts message drops as they occur, including
+on mirrors that are still active. If two mirrors drop the same request
+message, each drop counts separately.
 
 #### Metric labels
 
