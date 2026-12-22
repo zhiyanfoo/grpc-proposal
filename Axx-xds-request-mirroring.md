@@ -262,17 +262,16 @@ waiting indefinitely. To limit how many workers accumulate, each grpc-go
 channel uses a `ClusterLimiter` to decide which mirrors can start.
 
 All routes and policies on the channel that mirror to the same xDS cluster
-share a pool of slots. The limit is **32 slots plus 2 per active primary
-RPC sampled for that cluster**. The 32 base slots accommodate mirrors that
-take longer than their primaries. The grpc-go prototype hardcodes both
+share a pool of slots. Each cluster starts with **32 slots** to accommodate
+mirrors that take longer than their primaries. Each policy that passes
+sampling for that cluster adds **2 slots** until its primary RPC finishes,
+even if discovery is still pending. The grpc-go prototype hardcodes both
 values for now.
 
-A primary counts once for a cluster if at least one policy targeting it
-passes sampling, even if discovery is still pending. If two policies select
-the same cluster, each mirror needs its own slot.
-
-For example, if 10 of 1,000 active primary RPCs pass sampling for a cluster,
-the limit is 52 slots. The other 990 RPCs contribute no slots.
+For example, suppose two active primary RPCs select mirrors for the same
+cluster. Two policies pass sampling on the first RPC and one on the second.
+The three selections raise the limit to 38 slots. Each mirror uses one
+slot. When the first primary finishes, the limit drops to 34.
 
 Before starting a worker, gRPC tries to reserve a slot. At capacity, gRPC
 skips the new mirror without waiting or retrying. The primary and mirrors
@@ -373,8 +372,9 @@ when reserving a slot. A primary can finish immediately afterward, lowering
 the limit. The limiter never cancels existing mirrors, so a stalled cluster
 can remain above its limit indefinitely.
 
-For example, suppose a burst leaves 40 mirrors running with four sampled
-primaries still active. When three finish, the limit drops from 40 to 34.
+For example, suppose a burst leaves 40 mirrors running. Four active
+primaries each selected one mirror for the cluster. When three primaries
+finish, the limit drops from 40 to 34.
 All 40 mirrors keep their slots. While the limit stays at 34, gRPC skips
 new mirrors to that cluster until fewer than 34 slots are in use.
 
@@ -394,9 +394,9 @@ For each outgoing RPC, the resolver samples each mirror policy on the matched
 route independently. A sampled destination is eligible if the RPC's xDS
 snapshot contains a usable cluster configuration and the resolver has an
 active entry for that cluster. The resolver puts the eligible destinations
-and the set of sampled clusters in `RPCConfig.Mirroring`. If no policy
-passes sampling, the resolver omits the plan and the primary bypasses
-the limiter.
+and the number of sampled policies per cluster in `RPCConfig.Mirroring`.
+If no policy passes sampling, the resolver omits the plan and the primary
+bypasses the limiter.
 
 After route selection, the stream wrapper holds the plan
 while the selected route's request filters run. If a filter finishes the RPC
@@ -479,7 +479,8 @@ and the resolver's active cluster entries.
 
 When at least one policy passes sampling, the resolver passes a
 `*mirroring.Plan` to the RPC layer in `RPCConfig.Mirroring`.
-`SampledClusters` lists each sampled cluster once, before discovery checks.
+`SelectionsByCluster` counts how many policies passed sampling for each
+cluster before discovery checks.
 For each eligible destination, the plan also includes a cluster reference,
 authority settings, ordered header mutations, and an optional timeout.
 Primary retries reuse the original selection. Configuration updates apply
