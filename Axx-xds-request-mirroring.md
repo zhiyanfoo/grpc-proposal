@@ -193,8 +193,7 @@ virtual_hosts:
 * The primary can send each message as soon as its own transport is ready.
 * Each selected mirror progresses independently. A slow or failed mirror
   affects only its own copy of the RPC.
-* Mirror delivery is best effort. A streaming mirror can miss messages when it
-  falls behind.
+* Mirror delivery is best effort.
 
 ## Design decisions
 
