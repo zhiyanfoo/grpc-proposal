@@ -292,6 +292,11 @@ HTTP `:authority` values.
 | Suffix disabled | `my-server` | `my-custom-authority` |
 | Literal `my-server-experiment` | `my-server-experiment` | `my-server-experiment` |
 
+To rewrite only the mirror's authority, set `host_rewrite_literal` on the
+mirror policy. For example, setting it to `my-server-experiment` with the
+default channel settings above sends `my-server` to the primary and
+`my-server-experiment` to the mirror.
+
 With `host_rewrite_literal: my-routed-server` on the primary route, the
 default mirror policy sends `my-routed-server-shadow`.
 
