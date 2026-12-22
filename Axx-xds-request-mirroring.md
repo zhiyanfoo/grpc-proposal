@@ -277,6 +277,26 @@ behavior in [issue #49342](https://github.com/envoyproxy/envoy/issues/49342).
 Each selected mirror gets at most one attempt. Retrying the primary RPC
 neither launches another mirror nor replays messages into an existing one.
 
+### Mirror authority follows Envoy's rewrite semantics
+
+gRPC matches Envoy's mirror authority rules. It starts with the channel
+authority after any literal rewrite on the primary route. The mirror policy
+then replaces that value with its own literal, appends `-shadow` by default,
+or preserves it when the suffix is disabled and no mirror literal is set.
+[Envoy mirror policy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto.html#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy)
+
+For `xds:///my-server` with no primary route rewrite, the mirror sends the
+following HTTP `:authority` values.
+
+| Mirror policy | Channel default | `grpc.WithAuthority("my-custom-authority")` |
+| --- | --- | --- |
+| Default suffix | `my-server-shadow` | `my-custom-authority-shadow` |
+| Suffix disabled | `my-server` | `my-custom-authority` |
+| Literal `my-server-experiment` | `my-server-experiment` | `my-server-experiment` |
+
+grpc-go ignores `grpc.CallAuthority` on mirror streams and applies it to the
+primary RPC.
+
 ### Memory usage during failures
 
 If discovery has no usable cluster for a mirror, gRPC skips it before taking
