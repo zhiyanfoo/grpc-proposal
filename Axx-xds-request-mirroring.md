@@ -279,20 +279,29 @@ neither launches another mirror nor replays messages into an existing one.
 
 ### Mirror authority follows Envoy's rewrite semantics
 
-gRPC matches Envoy's mirror authority rules. It starts with the channel
-authority after any literal rewrite on the primary route. The mirror policy
-then replaces that value with its own literal, appends `-shadow` by default,
-or preserves it when the suffix is disabled and no mirror literal is set.
+gRPC follows Envoy's order for setting the mirror's HTTP `:authority`.
 [Envoy mirror policy](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto.html#envoy-v3-api-msg-config-route-v3-routeaction-requestmirrorpolicy)
 
-For `xds:///my-server` with no primary route rewrite, the mirror sends the
-following HTTP `:authority` values.
+1. **Choose the authority to copy.** Start with the channel authority. For
+   `xds:///my-server`, this is typically `my-server`. Setting
+   `grpc.WithAuthority("my-custom-authority")` makes it `my-custom-authority`.
+   A `host_rewrite_literal` on the primary route takes precedence.
+2. **Apply the mirror policy.** A `host_rewrite_literal` on the mirror policy
+   replaces the copied authority. Otherwise, append `-shadow` to the host
+   portion by default, or send the copied value as-is when
+   `disable_shadow_host_suffix_append` is `true`.
+
+For a primary route with no literal rewrite, the mirror sends these values.
 
 | Mirror policy | Channel default | `grpc.WithAuthority("my-custom-authority")` |
 | --- | --- | --- |
 | Default suffix | `my-server-shadow` | `my-custom-authority-shadow` |
 | Suffix disabled | `my-server` | `my-custom-authority` |
 | Literal `my-server-experiment` | `my-server-experiment` | `my-server-experiment` |
+
+With `host_rewrite_literal: my-routed-server` on the primary route, the
+default mirror policy sends `my-routed-server-shadow`. Disabling the suffix
+on the mirror policy sends `my-routed-server`.
 
 grpc-go ignores `grpc.CallAuthority` on mirror streams and applies it to the
 primary RPC.
