@@ -67,9 +67,9 @@ By default, gRPC appends `-shadow` to the host portion of the request
 authority, preserving the port. For example, `payments:443` becomes
 `payments-shadow:443`. When this field is `true` and the policy has no
 `host_rewrite_literal`, gRPC uses the mirror transport's normal authority
-selection. For example, with no application authority override, a mirror
-resolver that supplies `payments-test.example.com` as the server name
-yields `:authority: payments-test.example.com`.
+selection. For example, a mirror resolver that supplies
+`payments-test.example.com` as the server name yields
+`:authority: payments-test.example.com`.
 
 #### `host_rewrite_literal`
 
@@ -430,13 +430,14 @@ The primary queues messages and the end of the request before retry handling,
 so primary retries cannot duplicate mirrored messages.
 
 Each mirror uses the primary’s call settings but makes a single fail-fast
-attempt even when the primary uses wait-for-ready. gRPC applies the mirror
-policy’s authority settings with `auto_host_rewrite` disabled. If the policy
-specifies neither a literal rewrite nor the shadow suffix, the mirror uses
-normal authority selection for its own transport. The load balancer can
-still supply an explicit `:authority`. The worker sends queued messages in
-order, discards responses as they arrive, and releases the cluster reference
-when it finishes.
+attempt even when the primary uses wait-for-ready. An application-provided
+per-RPC authority override, such as Go's `grpc.CallAuthority`, applies only
+to the primary RPC. gRPC applies the mirror policy’s authority settings
+with `auto_host_rewrite` disabled. If the policy specifies neither a literal
+rewrite nor the shadow suffix, the mirror uses normal authority selection
+for its own transport. The load balancer can still supply an explicit
+`:authority`. The worker sends queued messages in order, discards responses
+as they arrive, and releases the cluster reference when it finishes.
 
 
 ## Observability
