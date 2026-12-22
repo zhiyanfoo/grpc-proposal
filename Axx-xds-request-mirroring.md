@@ -450,12 +450,7 @@ The primary queues messages and the end of the request before retry handling,
 so primary retries cannot duplicate mirrored messages.
 
 Each mirror uses the primary’s call settings but makes a single fail-fast
-attempt even when the primary uses wait-for-ready. An application-provided
-per-RPC authority override, such as Go's `grpc.CallAuthority`, applies only
-to the primary RPC. To build the mirror's authority, gRPC starts with the
-channel authority after any primary route literal rewrite, then applies
-the mirror policy's literal rewrite or shadow suffix. The mirror picker
-runs with `auto_host_rewrite` disabled. The load balancer can still supply
+attempt even when the primary uses wait-for-ready. The load balancer can still supply
 an explicit `:authority`. The worker sends queued messages in order,
 discards responses as they arrive, and releases the cluster reference
 when it finishes.
