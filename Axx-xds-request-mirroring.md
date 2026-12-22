@@ -41,8 +41,9 @@ often to select it, how to modify the mirrored request, and an optional timeout.
 | [`stat_prefix`](#stat_prefix) | Ignored | Supplies a prefix for Envoy’s per-policy mirror statistics. |
 
 gRPC treats a field marked **Ignored** as if it were absent and still applies
-the rest of the mirror policy. If the policy specifies an **Unsupported**
-destination such as `cluster_header`, gRPC skips the entire policy.
+the rest of the mirror policy. gRPC skips a policy that specifies only
+`cluster_header` as its destination. If a policy sets both `cluster` and
+`cluster_header` or sets neither, gRPC rejects the route configuration.
 
 #### `cluster`
 
@@ -58,9 +59,9 @@ a `numerator` of `10` and a `denominator` of `HUNDRED` give each eligible RPC a
 10% chance of selection. Omitting `runtime_fraction` selects every eligible
 RPC. gRPC ignores `runtime_fraction.runtime_key`.
 
-gRPC evaluates each policy independently, once per logical RPC. The decision
-applies to the entire stream. Primary retries reuse the decision without
-starting additional mirrors.
+The policies on a logical RPC [share one random draw](#mirror-policies-share-one-random-draw).
+Each policy compares that draw with its own fraction. The selection applies
+to the entire stream. Primary retries reuse it without starting more mirrors.
 
 #### `timeout`
 
@@ -123,9 +124,10 @@ supported entries in order.
 [Envoy header mutations](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/common/mutation_rules/v3/mutation_rules.proto.html#envoy-v3-api-msg-config-common-mutation-rules-v3-headermutation)
 
 For supported entries, gRPC applies A102’s header validation rules. Each
-header name and value has a 32,768-byte limit. Protected names include `host`
-and pseudo-headers such as `:authority`. A validation failure in a supported
-entry causes gRPC to reject (NACK) the xDS resource.
+header name and value has a 32,768-byte limit. Protected names include `host`,
+names beginning with `grpc-`, and pseudo-headers such as `:authority`.
+A validation failure in a supported entry causes gRPC to reject (NACK)
+the xDS resource.
 [A102 header representation](A102-xds-grpc-service.md#header-representation)
 
 #### `cluster_header`
@@ -152,15 +154,19 @@ Applications can group mirror metrics by destination using the
 
 ### Configuring the streaming mirror queue in grpc-go
 
-`WithMaxPendingMessagesPerMirrorStream` sets how many outgoing messages can
-wait on each mirrored streaming RPC. The default of
-four gives the mirror room to absorb short delays while keeping the number of
-payloads it can retain small. The memory cost depends on message size and how
-many mirrors are active at once. Applications can lower the limit for large
-messages or raise it to accommodate bursts. See the
-[streaming queue experiment](#addendum-streaming-queue-experiment).
+The grpc-go prototype allows **eight pending messages per mirror stream**,
+in addition to the message being written. This limit is fixed. Unary and
+server-streaming RPCs send a single request message, so they use at most
+one queue slot.
 
-This example allows 16 pending messages per mirror stream on the channel.
+The proposed `WithMaxPendingMessagesPerMirrorStream` channel option would
+let applications adjust this limit. The public API is deferred pending
+feedback from grpc-go maintainers. A nonpositive value would use the
+default. See the [streaming queue experiment](#addendum-streaming-queue-experiment)
+for the tradeoff between burst capacity and memory use.
+
+With the proposed API, an application could allow 16 pending messages per
+mirror stream on a channel.
 
 ```go
 conn, err := grpc.NewClient("xds:///payments",
@@ -168,9 +174,6 @@ conn, err := grpc.NewClient("xds:///payments",
     grpc.WithMaxPendingMessagesPerMirrorStream(16),
 )
 ```
-
-A nonpositive value selects the default. Unary and server-streaming RPCs
-send a single request message, so they use at most one slot.
 
 ### Example xDS configuration
 
@@ -241,7 +244,7 @@ pending messages in order. In the
 message to wait increased the number of mirrors that received every message
 from 214 to 248 out of 300.
 
-The client can configure how many data messages may wait per worker.
+The queue limit applies separately to each mirror stream.
 A larger queue can absorb a longer burst. A smaller queue limits how many
 messages a lagging mirror can retain. If another message arrives when the
 mirror's queue is full, gRPC drops the new message. The worker keeps
@@ -310,10 +313,16 @@ router stops tracking a shadow after forwarding the end of the request. If
 the downstream stream ends earlier, the router cancels the shadows it still
 tracks.
 
-### Each mirror policy is sampled independently
+### Mirror policies share one random draw
 
-gRPC samples each mirror policy independently. Envoy tracks its sampling
-behavior in [issue #49342](https://github.com/envoyproxy/envoy/issues/49342).
+For each logical RPC, gRPC draws a single integer uniformly from 0 through
+999,999 and selects every policy whose fraction in millionths exceeds that
+value. Policies with equal fractions select the same RPCs. For example,
+if one policy selects 10% of RPCs and another selects 50%, every RPC
+selected by the first also passes sampling for the second. Each selected
+policy can start a separate mirror, even when both target the same cluster.
+
+If all policies specify 0% or 100%, gRPC needs no random draw.
 
 ### Each mirror gets at most one attempt
 
@@ -374,9 +383,9 @@ can remain above its limit indefinitely.
 
 For example, suppose a burst leaves 40 mirrors running. Four active
 primaries each selected one mirror for the cluster. When three primaries
-finish, the limit drops from 40 to 34.
-All 40 mirrors keep their slots. While the limit stays at 34, gRPC skips
-new mirrors to that cluster until fewer than 34 slots are in use.
+finish, the limit drops from 40 to 34. All 40 mirrors keep their slots.
+While the limit stays at 34, gRPC skips new mirrors to that cluster until
+fewer than 34 slots are in use.
 
 These limits cannot guarantee a fixed memory bound. Message sizes vary,
 and each channel tracks its own set of mirror clusters. A
@@ -390,25 +399,25 @@ resolver stores the effective policies on each route in its config selector.
 It subscribes dynamically to mirror-only clusters and includes their load
 balancer entries in the generated service config.
 
-For each outgoing RPC, the resolver samples each mirror policy on the matched
-route independently. A sampled destination is eligible if the RPC's xDS
+For each outgoing RPC, the resolver evaluates the matched route's mirror
+policies using a shared draw. A sampled destination is eligible if the RPC's xDS
 snapshot contains a usable cluster configuration and the resolver has an
 active entry for that cluster. The resolver puts the eligible destinations
 and the number of sampled policies per cluster in `RPCConfig.Mirroring`.
 If no policy passes sampling, the resolver omits the plan and the primary
 bypasses the limiter.
 
-After route selection, the stream wrapper holds the plan
-while the selected route's request filters run. If a filter finishes the RPC
-before creating the primary `clientStream`, the wrapper releases the pending
-cluster references.
+Before request filters run, the stream wrapper calls `TrackPrimaryRPC` with
+the selection counts. The returned `RPCBudget` tracks this primary's
+contribution to each cluster's limit. When the primary finishes, the wrapper
+calls `PrimaryRPCDone` to remove those contributions, even if a filter ended
+the RPC before creating the primary `clientStream`.
 
 When the filter chain creates the primary `clientStream`, the stream claims
 the pending plan if it is still available. It starts one worker for each
-destination that obtains a slot and owns one controller for all active mirrors.
-
-The primary stream hands each serialized message to the controller and
-continues with its own send. Each worker writes to its mirror independently.
+destination that obtains a slot. A `mirroring.Fanout` distributes each
+serialized request message to the active mirrors. The primary continues
+with its own send while each worker writes independently.
 
 ## Implementation details
 
@@ -429,7 +438,10 @@ type RequestMirrorPolicy struct {
     HostRewriteLiteral            string
 
     // Supported header mutations in configuration order.
-    RequestHeadersMutations []mirroring.HeaderMutation
+    RequestHeaderMutations []mirroring.HeaderMutation
+
+    // Zero preserves the primary deadline, if any.
+    Timeout time.Duration
 }
 
 type RouteConfigUpdate struct {
@@ -472,17 +484,17 @@ empty, the route has no mirrors. If the chosen list contains only unsupported
 overrides its parent. The resolver stores the effective policies on the route.
 [Envoy policy inheritance](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route.proto.html#envoy-v3-api-field-config-route-v3-routeconfiguration-request-mirror-policies)
 
-`SelectConfig` picks the primary cluster using the route's existing weighted
-selector. It then samples each mirror policy independently of that choice
-and checks the sampled destination against this RPC's discovery snapshot
-and the resolver's active cluster entries.
+`SelectConfig` selects the primary cluster using the route's existing
+selection logic. Mirror sampling is independent of the primary cluster
+choice. The resolver checks each sampled destination against this RPC's
+discovery snapshot and the resolver's active cluster entries.
 
 When at least one policy passes sampling, the resolver passes a
 `*mirroring.Plan` to the RPC layer in `RPCConfig.Mirroring`.
 `SelectionsByCluster` counts how many policies passed sampling for each
-cluster before discovery checks.
-For each eligible destination, the plan also includes a cluster reference,
-authority settings, ordered header mutations, and an optional timeout.
+cluster before discovery checks. For each eligible destination, the plan
+also includes a cluster reference, authority settings, ordered header
+mutations, and an optional timeout.
 Primary retries reuse the original selection. Configuration updates apply
 to subsequent RPCs.
 [A31 config selector](A31-xds-timeout-support-and-config-selector.md)
@@ -517,24 +529,26 @@ behavior is unchanged.
 ### Per-RPC mirror state
 
 While the route’s request filters run, gRPC holds a cluster reference for each
-selected mirror. If a filter finishes the RPC before creating the primary
+eligible mirror. If a filter finishes the RPC before creating the primary
 stream, gRPC releases those references. Caller cancellation or channel shutdown
 can also release them before the mirrors start.
 
-When the primary stream is created, gRPC reserves a slot for each pending
-mirror or releases its cluster reference if the cluster is at capacity.
+When the primary stream is created, `RPCBudget.TryNewStream` tries to
+reserve a slot for each eligible mirror. If the cluster is at capacity,
+gRPC releases the cluster reference and increments
+[`grpc.client.mirror.admission_rejected`](#mirror-lifecycle-metrics).
 Each admitted mirror starts a worker using the context passed through the
 filters. It gets its own copy of the outgoing metadata, its own write queue,
-and independent cancellation.
-The primary queues messages and the end of the request before retry handling,
-so primary retries cannot duplicate mirrored messages.
+and independent cancellation. The primary queues messages and the end of
+the request before retry handling, so primary retries cannot duplicate
+mirrored messages.
 
 Each mirror uses the primary’s call settings but makes a single fail-fast
-attempt even when the primary uses wait-for-ready. The load balancer can still supply
-an explicit `:authority`. The worker sends queued messages in order,
-discards responses as they arrive, and releases the cluster reference
-when it finishes.
-
+attempt even when the primary uses wait-for-ready. The load balancer can
+still supply an explicit `:authority`. The worker writes queued messages
+in order while a reader discards responses. Together they use one mirror
+RPC slot. Once both finish, cleanup releases the cluster reference and
+the slot.
 
 ## Observability
 
@@ -624,8 +638,13 @@ using the same generated delays across settings.
 | Allow one message to wait | 248 of 300 (82.7%) |
 | Allow up to four messages to wait | 292 of 300 (97.3%) |
 
-The prototype used for these trials canceled a mirror at the first overflow.
 A mirror counted as complete only if it received every chunk in order and
-the RPC finished successfully. All 900 primary uploads completed.
+the RPC finished successfully. All 900 primary uploads completed. The
+earlier prototype used for these trials canceled a mirror at the first
+overflow. The current prototype drops the new message and keeps the
+stream open.
 
-The queue limit is a per-deployment choice. In this example, four waiting slots could keep up to 512 KiB of chunk payloads alive per mirror stream, in addition to the chunk being written. A deployment can choose how much temporary lag to absorb based on its message sizes, how quickly callers send, and how many mirrored streams can be active at once.
+In this experiment, four waiting slots could retain up to 512 KiB of chunk
+payloads per stream, in addition to the chunk being written. The current
+eight-slot queue could retain up to 1 MiB of pending payloads at the same
+chunk size. The experiment did not measure delivery with eight slots.
