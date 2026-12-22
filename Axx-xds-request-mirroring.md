@@ -303,7 +303,7 @@ With `host_rewrite_literal: my-routed-server` on the primary route, the
 default mirror policy sends `my-routed-server-shadow`. Disabling the suffix
 on the mirror policy sends `my-routed-server`.
 
-`grpc.CallAuthority` applies only to the primary RPC.
+`CallAuthority` is ignored for mirror policies.
 
 ### Memory usage during failures
 
