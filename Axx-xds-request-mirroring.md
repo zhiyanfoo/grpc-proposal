@@ -408,10 +408,10 @@ If no policy passes sampling, the resolver omits the plan and the primary
 bypasses the limiter.
 
 Before request filters run, the stream wrapper calls `TrackPrimaryRPC` with
-the selection counts. The returned `RPCBudget` tracks this primary's
+the selection counts. The returned `PrimaryRPCTracker` tracks the primary's
 contribution to each cluster's limit. When the primary finishes, the wrapper
-calls `PrimaryRPCDone` to remove those contributions, even if a filter ended
-the RPC before creating the primary `clientStream`.
+calls the tracker's `Finish` method to remove those contributions, even if
+a filter ended the RPC before creating the primary `clientStream`.
 
 When the filter chain creates the primary `clientStream`, the stream claims
 the pending plan if it is still available. It starts one worker for each
@@ -533,9 +533,10 @@ eligible mirror. If a filter finishes the RPC before creating the primary
 stream, gRPC releases those references. Caller cancellation or channel shutdown
 can also release them before the mirrors start.
 
-When the primary stream is created, `RPCBudget.TryNewStream` tries to
-reserve a slot for each eligible mirror. If the cluster is at capacity,
-gRPC releases the cluster reference and increments
+When the primary stream is created, `PrimaryRPCTracker.TryNewStream` tries
+to reserve a slot for each eligible mirror. If the primary has already
+finished or the cluster is at capacity, gRPC releases the cluster reference.
+Only a rejection due to capacity increments
 [`grpc.client.mirror.admission_rejected`](#mirror-lifecycle-metrics).
 Each admitted mirror starts a worker using the context passed through the
 filters. It gets its own copy of the outgoing metadata, its own write queue,
