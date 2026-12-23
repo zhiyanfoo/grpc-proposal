@@ -557,9 +557,9 @@ each drop counts separately. A rejected mirror never creates a queue.
 - **`grpc.client.mirror.duration`**
   - `grpc.status` is required and records the terminal RPC status. It can be
     `OK` even when gRPC dropped messages.
-  - `grpc.mirror.result` is required. Its value is `buffer_limit` if the mirror
-    dropped at least one message because its queue was full, or `completed`
-    otherwise.
+  - `grpc.mirror.queue_overflow` is required. It is `true` if gRPC dropped
+    at least one request message because the mirror's queue was full and
+    `false` otherwise. A failed RPC can have `queue_overflow=false`.
 - **`grpc.client.mirror.no_usable_cluster`** requires `grpc.mirror.skip_reason`.
   - `discovery_pending` means the configuration snapshot has no cluster
     result or no cluster configuration yet.
